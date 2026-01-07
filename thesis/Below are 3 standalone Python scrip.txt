@@ -1,0 +1,343 @@
+Below are **3 standalone Python scripts** (ECB “penguin”, CTR nonce reuse, weak password brute-force). They’re written to be **reproducible** and easy to run.
+
+**Install dependency:**
+
+```bash
+pip install cryptography
+```
+
+---
+
+## 1) `demo_ecb_penguin.py` (ECB structural leakage on BMP)
+
+```python
+#!/usr/bin/env python3
+"""
+demo_ecb_penguin.py
+
+Encrypts the *pixel data* of a BMP file using AES-ECB, leaving the BMP header intact.
+Result: the output image stays a valid BMP and often shows visible structure ("ECB penguin").
+
+Notes:
+- ECB is insecure for structured data (this is a demonstration).
+- We encrypt only full 16-byte blocks and leave any remaining tail bytes unchanged
+  to preserve the original file size.
+"""
+
+import argparse
+from pathlib import Path
+from typing import Tuple
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.backends import default_backend
+
+
+BMP_HEADER_LEN = 54  # standard BMP header size
+
+
+def parse_hex_key(hex_str: str) -> bytes:
+    b = bytes.fromhex(hex_str)
+    if len(b) not in (16, 24, 32):
+        raise ValueError("Key must be 16/24/32 bytes (AES-128/192/256) in hex.")
+    return b
+
+
+def aes_ecb_encrypt_blocks(key: bytes, data: bytes) -> bytes:
+    cipher = Cipher(algorithms.AES(key), modes.ECB(), backend=default_backend())
+    encryptor = cipher.encryptor()
+
+    full_len = (len(data) // 16) * 16
+    head = data[:full_len]
+    tail = data[full_len:]  # unchanged to keep same length
+
+    out = bytearray()
+    for i in range(0, len(head), 16):
+        out += encryptor.update(head[i:i + 16])
+    out += encryptor.finalize()
+    out += tail
+    return bytes(out)
+
+
+def count_repeated_blocks(data: bytes) -> Tuple[int, int]:
+    """Returns (unique_blocks, repeated_blocks) for 16-byte blocks only."""
+    full_len = (len(data) // 16) * 16
+    blocks = [data[i:i + 16] for i in range(0, full_len, 16)]
+    seen = {}
+    for blk in blocks:
+        seen[blk] = seen.get(blk, 0) + 1
+    repeated = sum(1 for v in seen.values() if v > 1)
+    return (len(seen), repeated)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--in", dest="inp", required=True, help="Input BMP file (e.g., tux.bmp)")
+    ap.add_argument("--out", dest="out", required=True, help="Output BMP file")
+    ap.add_argument(
+        "--key-hex",
+        dest="key_hex",
+        default="00112233445566778899aabbccddeeff",
+        help="AES key in hex (default is a fixed demo key; 16/24/32 bytes).",
+    )
+    args = ap.parse_args()
+
+    in_path = Path(args.inp)
+    out_path = Path(args.out)
+
+    raw = in_path.read_bytes()
+    if len(raw) < BMP_HEADER_LEN:
+        raise ValueError("File too small to be a BMP or has an unexpected format.")
+
+    header = raw[:BMP_HEADER_LEN]
+    body = raw[BMP_HEADER_LEN:]
+
+    key = parse_hex_key(args.key_hex)
+    encrypted_body = aes_ecb_encrypt_blocks(key, body)
+
+    out_path.write_bytes(header + encrypted_body)
+
+    uniq, rep = count_repeated_blocks(encrypted_body)
+    print("ECB demo complete.")
+    print(f"Input : {in_path}")
+    print(f"Output: {out_path}")
+    print(f"Key (hex): {key.hex()}")
+    print(f"Ciphertext unique blocks: {uniq}, repeated blocks: {rep} (16-byte blocks)")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Run:
+
+```bash
+python demo_ecb_penguin.py --in tux.bmp --out tux_ecb_encrypted.bmp
+```
+
+---
+
+## 2) `demo_ctr_nonce_reuse.py` (CTR nonce reuse ⇒ XOR plaintext relationship)
+
+```python
+#!/usr/bin/env python3
+"""
+demo_ctr_nonce_reuse.py
+
+Shows the CTR "two-time pad" problem:
+If you reuse the same (key, IV) in CTR mode, you reuse the keystream.
+
+Then:
+C1 XOR C2 = (P1 XOR KS) XOR (P2 XOR KS) = P1 XOR P2
+"""
+
+import argparse
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.backends import default_backend
+
+
+def xor_bytes(a: bytes, b: bytes) -> bytes:
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
+def aes_ctr_encrypt(key: bytes, iv: bytes, plaintext: bytes) -> bytes:
+    # In cryptography, CTR takes a 16-byte "initial counter block" (often called IV).
+    cipher = Cipher(algorithms.AES(key), modes.CTR(iv), backend=default_backend())
+    enc = cipher.encryptor()
+    return enc.update(plaintext) + enc.finalize()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--p1", default="Attack at dawn!!", help="Plaintext 1 (must match length of p2)")
+    ap.add_argument("--p2", default="Attack at dusk!!", help="Plaintext 2 (must match length of p1)")
+    ap.add_argument(
+        "--key-hex",
+        default="00112233445566778899aabbccddeeff",
+        help="AES key in hex (16/24/32 bytes)",
+    )
+    ap.add_argument(
+        "--iv-hex",
+        default="000102030405060708090a0b0c0d0e0f",
+        help="CTR IV/initial counter block in hex (MUST be 16 bytes for AES)",
+    )
+    args = ap.parse_args()
+
+    p1 = args.p1.encode("utf-8")
+    p2 = args.p2.encode("utf-8")
+    if len(p1) != len(p2):
+        raise ValueError(f"p1 and p2 must have the same length. Got {len(p1)} and {len(p2)}.")
+
+    key = bytes.fromhex(args.key_hex)
+    iv = bytes.fromhex(args.iv_hex)
+    if len(iv) != 16:
+        raise ValueError("CTR IV must be 16 bytes (32 hex chars) for AES in this library.")
+
+    c1 = aes_ctr_encrypt(key, iv, p1)
+    c2 = aes_ctr_encrypt(key, iv, p2)
+
+    x = xor_bytes(c1, c2)
+    expected = xor_bytes(p1, p2)
+
+    print("CTR nonce/IV reuse demo")
+    print(f"Key (hex): {key.hex()}")
+    print(f"IV  (hex): {iv.hex()}  (reused intentionally)")
+    print(f"P1: {args.p1}")
+    print(f"P2: {args.p2}")
+    print(f"C1 (hex): {c1.hex()}")
+    print(f"C2 (hex): {c2.hex()}")
+    print(f"C1 XOR C2 (hex): {x.hex()}")
+    print(f"P1 XOR P2 (hex): {expected.hex()}")
+    print(f"Check: (C1 XOR C2) == (P1 XOR P2) -> {x == expected}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Run:
+
+```bash
+python demo_ctr_nonce_reuse.py
+```
+
+---
+
+## 3) `demo_bruteforce_low_entropy.py` (weak password-derived key ⇒ feasible offline guessing)
+
+This demonstrates the principle safely by default (small search space). You can increase length, but pure Python will get slow fast.
+
+```python
+#!/usr/bin/env python3
+"""
+demo_bruteforce_low_entropy.py
+
+Demonstrates offline guessing when AES keys are derived from low-entropy passwords
+using a *fast* construction (SHA-256(password)) instead of a real password KDF.
+
+We encrypt a known-format plaintext using AES-GCM, then brute-force the password.
+
+IMPORTANT:
+- This is for authorized testing/education only.
+- For length=6 lowercase (26^6 = 308,915,776 guesses), pure Python will be slow.
+  Use this demo to show the *mechanism* and measure rates for smaller spaces.
+"""
+
+import argparse
+import itertools
+import string
+import time
+import hashlib
+from dataclasses import dataclass
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+
+@dataclass
+class DemoCiphertext:
+    nonce: bytes
+    ciphertext_and_tag: bytes  # AESGCM returns ciphertext||tag
+
+
+def derive_key_sha256(password: str) -> bytes:
+    # Fast (insecure) key derivation: NOT recommended in real systems.
+    return hashlib.sha256(password.encode("utf-8")).digest()  # 32 bytes -> AES-256
+
+
+def encrypt_with_password(password: str, plaintext: bytes, aad: bytes = b"") -> DemoCiphertext:
+    key = derive_key_sha256(password)
+    aesgcm = AESGCM(key)
+    nonce = b"\x00" * 12  # fixed nonce for reproducibility of the demo (NOT a best practice)
+    ct = aesgcm.encrypt(nonce, plaintext, aad)
+    return DemoCiphertext(nonce=nonce, ciphertext_and_tag=ct)
+
+
+def try_decrypt(password: str, demo: DemoCiphertext, aad: bytes = b"") -> bytes | None:
+    key = derive_key_sha256(password)
+    aesgcm = AESGCM(key)
+    try:
+        return aesgcm.decrypt(demo.nonce, demo.ciphertext_and_tag, aad)
+    except Exception:
+        return None
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--length", type=int, default=4, help="Password length (default 4 for speed)")
+    ap.add_argument("--charset", default="lowercase", choices=["lowercase", "digits", "lowercase+digits"])
+    ap.add_argument("--target-password", default="test", help="Password used to generate the ciphertext (must match length)")
+    ap.add_argument("--max-tries", type=int, default=0, help="Stop after this many guesses (0 = no limit)")
+    args = ap.parse_args()
+
+    if args.charset == "lowercase":
+        alphabet = string.ascii_lowercase
+    elif args.charset == "digits":
+        alphabet = string.digits
+    else:
+        alphabet = string.ascii_lowercase + string.digits
+
+    if len(args.target_password) != args.length:
+        raise ValueError("target-password length must match --length for this demo.")
+
+    # Known-format plaintext (prefix check acts like “known plaintext / known structure”)
+    plaintext = b"MSG: demo payload for brute-force test"
+    aad = b"demo-aad"
+
+    demo = encrypt_with_password(args.target_password, plaintext, aad=aad)
+
+    print("Brute-force demo (offline guessing)")
+    print(f"Alphabet size: {len(alphabet)}")
+    print(f"Length: {args.length}")
+    print(f"Search space: {len(alphabet) ** args.length:,} candidates")
+    print(f"Nonce (hex): {demo.nonce.hex()}")
+    print(f"Ciphertext||tag (hex): {demo.ciphertext_and_tag.hex()[:64]}... (truncated)")
+    print("Starting brute force...")
+
+    start = time.perf_counter()
+    tries = 0
+
+    for tup in itertools.product(alphabet, repeat=args.length):
+        pwd = "".join(tup)
+        tries += 1
+
+        pt = try_decrypt(pwd, demo, aad=aad)
+        if pt is not None and pt.startswith(b"MSG:"):
+            elapsed = time.perf_counter() - start
+            rate = tries / elapsed if elapsed > 0 else float("inf")
+            print("\nFOUND!")
+            print(f"Password: {pwd}")
+            print(f"Recovered plaintext: {pt!r}")
+            print(f"Tries: {tries:,}")
+            print(f"Time: {elapsed:.4f} s")
+            print(f"Rate: {rate:,.0f} guesses/s")
+            return
+
+        if args.max_tries and tries >= args.max_tries:
+            break
+
+    elapsed = time.perf_counter() - start
+    rate = tries / elapsed if elapsed > 0 else 0.0
+    print("\nNot found within limit.")
+    print(f"Tries: {tries:,}")
+    print(f"Time: {elapsed:.4f} s")
+    print(f"Rate: {rate:,.0f} guesses/s")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Run (fast default):
+
+```bash
+python demo_bruteforce_low_entropy.py --length 4 --target-password test
+```
+
+Try bigger (will take longer):
+
+```bash
+python demo_bruteforce_low_entropy.py --length 5 --target-password abcde
+```
+
+---
+
+If you tell me whether you’re using **pycryptodome** or **cryptography** in the rest of your thesis, I can align the code and your write-up wording (IV/nonce naming and lengths) perfectly.
